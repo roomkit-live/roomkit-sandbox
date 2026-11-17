@@ -59,6 +59,25 @@ def _wrap_command(cmd: list[str], workdir: str, *, reads_env: bool) -> list[str]
     return ["sh", "-c", " && ".join(parts)]
 
 
+#: Phases a pod never leaves: with ``restartPolicy: Never`` it will not run again.
+_ENDED_PHASES = frozenset({"Failed", "Succeeded"})
+
+
+def _hidden_sysfs() -> tuple[list[Any], list[Any]]:
+    """The volume and mount that put an empty read-only tmpfs over ``/sys``.
+
+    The runtime then drops its sysfs mount for this path, so nothing a command
+    runs can read the node's device attributes.
+    """
+    from kubernetes.client import V1EmptyDirVolumeSource, V1Volume, V1VolumeMount
+
+    name = "host-sysfs-hidden"
+    volume = V1Volume(
+        name=name, empty_dir=V1EmptyDirVolumeSource(medium="Memory", size_limit="1Mi")
+    )
+    return [volume], [V1VolumeMount(name=name, mount_path="/sys", read_only=True)]
+
+
 def _safe_pod_name(session_id: str) -> str:
     """Convert a session ID to a valid K8s pod name."""
     name = re.sub(r"[^a-z0-9-]", "-", session_id.lower())
@@ -87,6 +106,10 @@ class KubernetesSandboxBackend:
         namespace: Kubernetes namespace.
         service_account: Service account for pods.
         image_pull_secret: Optional image pull secret name.
+        hide_host_sysfs: Mount an empty read-only tmpfs over ``/sys``, so a
+            command never reads the node's sysfs. Reading some of its files
+            hard-freezes some boards (a Rockchip RK3588 did, three times,
+            under an agent searching the whole filesystem). On by default.
     """
 
     def __init__(
@@ -96,12 +119,14 @@ class KubernetesSandboxBackend:
         service_account: str = "default",
         image_pull_secret: str = "",  # nosec B107
         extra_env: dict[str, str] | None = None,
+        hide_host_sysfs: bool = True,
     ) -> None:
         self._image = image
         self._namespace = namespace
         self._service_account = service_account
         self._image_pull_secret = image_pull_secret
         self._extra_env = extra_env or {}
+        self._hide_host_sysfs = hide_host_sysfs
         self._core_api: Any = None
         self._stream: Any = None
         self._session_pods: dict[str, str] = {}
@@ -172,7 +197,21 @@ class KubernetesSandboxBackend:
     ) -> str:
         """Create a sandbox pod and return its name."""
         self._init_client()
+        pod_name = _safe_pod_name(session_id)
+        await self._create_pod(self._build_pod(pod_name, session_id, labels, env))
+        await self._wait_for_pod_ready(pod_name)
+        self._session_pods[session_id] = pod_name
+        logger.info("Created sandbox pod %s (session=%s)", pod_name, session_id)
+        return pod_name
 
+    def _build_pod(
+        self,
+        pod_name: str,
+        session_id: str,
+        labels: dict[str, str] | None,
+        env: dict[str, str] | None,
+    ) -> Any:
+        """The pod a session's sandbox runs in."""
         from kubernetes.client import (
             V1Container,
             V1EnvVar,
@@ -183,8 +222,6 @@ class KubernetesSandboxBackend:
             V1ResourceRequirements,
             V1SecurityContext,
         )
-
-        pod_name = _safe_pod_name(session_id)
 
         # Build labels (sanitize values — K8s forbids colons etc.)
         k8s_labels = {
@@ -200,8 +237,9 @@ class KubernetesSandboxBackend:
         if env:
             merged_env.update(env)
         env_vars = [V1EnvVar(name=k, value=v) for k, v in merged_env.items()]
+        volumes, mounts = _hidden_sysfs() if self._hide_host_sysfs else (None, None)
 
-        pod = V1Pod(
+        return V1Pod(
             metadata=V1ObjectMeta(name=pod_name, labels=k8s_labels),
             spec=V1PodSpec(
                 restart_policy="Never",
@@ -211,6 +249,7 @@ class KubernetesSandboxBackend:
                     if self._image_pull_secret
                     else None
                 ),
+                volumes=volumes,
                 containers=[
                     V1Container(
                         name="sandbox",
@@ -223,27 +262,58 @@ class KubernetesSandboxBackend:
                             limits={"cpu": "1", "memory": "512Mi"},
                         ),
                         security_context=V1SecurityContext(run_as_user=1000),
+                        volume_mounts=mounts,
                     )
                 ],
             ),
         )
 
+    async def _create_pod(self, pod: Any) -> None:
+        """Create ``pod``, or keep the live pod that already holds its name.
+
+        A pod that holds the name but has ended is replaced: a sandbox pod never
+        restarts, so once its node rebooted under it, it stays ``Failed`` for
+        good, and reusing it failed every later command of its session.
+        """
+        name = pod.metadata.name
         try:
-            await asyncio.to_thread(
-                self._core_api.create_namespaced_pod,
-                self._namespace,
-                pod,
+            await asyncio.to_thread(self._core_api.create_namespaced_pod, self._namespace, pod)
+            return
+        except Exception as e:
+            if "AlreadyExists" not in str(e):
+                raise
+        phase = await self._phase(name)
+        if phase not in _ENDED_PHASES:
+            logger.warning("Pod %s already exists, reusing", name)
+            return
+        logger.warning("Pod %s has ended (%s), replacing it", name, phase)
+        await self._delete_and_wait(name)
+        await asyncio.to_thread(self._core_api.create_namespaced_pod, self._namespace, pod)
+
+    async def _phase(self, pod_name: str) -> str | None:
+        """The pod's phase, or ``None`` once it is gone."""
+        try:
+            pod = await asyncio.to_thread(
+                self._core_api.read_namespaced_pod, pod_name, self._namespace
             )
         except Exception as e:
-            if "AlreadyExists" in str(e):
-                logger.warning("Pod %s already exists, reusing", pod_name)
-            else:
-                raise
+            if "not found" in str(e).lower():
+                return None
+            raise
+        return pod.status.phase
 
-        await self._wait_for_pod_ready(pod_name)
-        self._session_pods[session_id] = pod_name
-        logger.info("Created sandbox pod %s (session=%s)", pod_name, session_id)
-        return pod_name
+    async def _delete_and_wait(self, pod_name: str, timeout: int = 60) -> None:
+        """Delete ``pod_name`` and return once the name is free again."""
+        try:
+            await asyncio.to_thread(self._core_api.delete_namespaced_pod, pod_name, self._namespace)
+        except Exception as e:
+            if "not found" not in str(e).lower():
+                raise
+        start = time.monotonic()
+        while await self._phase(pod_name) is not None:
+            if time.monotonic() - start > timeout:
+                raise TimeoutError(f"Pod {pod_name} still present {timeout}s after deletion")
+            await asyncio.sleep(1)
 
     async def _wait_for_pod_ready(self, pod_name: str, timeout: int = 60) -> None:
         """Wait for pod to reach Running state."""

@@ -67,6 +67,7 @@ class MockPodList:
 class MockCoreApi:
     def __init__(self):
         self.created_pods = []
+        self.created_specs = []
         self.deleted_pods = []
         self._pods = {}
 
@@ -75,7 +76,11 @@ class MockCoreApi:
 
     def create_namespaced_pod(self, namespace, pod):
         name = pod.metadata.name
+        if name in self._pods:
+            # What the API server answers for a taken name.
+            raise Exception('(409) Reason: Conflict ... "reason":"AlreadyExists"')
         self.created_pods.append(name)
+        self.created_specs.append(pod)
         self._pods[name] = MockPod(name)
 
     def read_namespaced_pod(self, name, namespace):
@@ -150,6 +155,63 @@ async def test_create_container(backend):
     pod_name = await backend.create_container("test-session")
     assert pod_name == "sandbox-test-session"
     assert len(backend._core_api.created_pods) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["Failed", "Succeeded"])
+async def test_a_pod_that_ended_does_not_hold_its_sessions_name(backend, phase):
+    """A sandbox pod never restarts, and its name is its session's. Once it has
+    ended (its node rebooted under it), the session's next pod takes its place
+    rather than waiting on a pod that will never run again."""
+    backend._core_api._pods["sandbox-ended"] = MockPod("sandbox-ended", phase=phase, ready=False)
+
+    pod_name = await backend.create_container("ended")
+
+    assert pod_name == "sandbox-ended"
+    assert backend._core_api.deleted_pods == ["sandbox-ended"]
+    assert backend._core_api.created_pods == ["sandbox-ended"]
+    assert await backend.container_exists("sandbox-ended")
+
+
+@pytest.mark.asyncio
+async def test_a_live_pod_holding_the_name_is_reused(backend):
+    """Positive control: two creates for one session converge on one pod."""
+    await backend.create_container("twice")
+
+    await backend.create_container("twice")
+
+    assert backend._core_api.created_pods == ["sandbox-twice"]
+    assert backend._core_api.deleted_pods == []
+
+
+def _sys_mounts(pod):
+    container = pod.spec.containers[0]
+    return [m for m in container.volume_mounts or [] if m.mount_path == "/sys"]
+
+
+@pytest.mark.asyncio
+async def test_a_sandbox_does_not_see_the_hosts_sysfs(backend):
+    """A command reading the host's /sys can freeze the board under it (a
+    Rockchip RK3588 did, three times): /sys is an empty read-only tmpfs."""
+    await backend.create_container("hidden")
+
+    (pod,) = backend._core_api.created_specs
+    (mount,) = _sys_mounts(pod)
+    assert mount.read_only is True
+    (volume,) = [v for v in pod.spec.volumes if v.name == mount.name]
+    assert volume.empty_dir.medium == "Memory"
+
+
+@pytest.mark.asyncio
+async def test_the_hosts_sysfs_can_be_left_visible():
+    backend = KubernetesSandboxBackend(namespace="test", hide_host_sysfs=False)
+    backend._core_api = MockCoreApi()
+
+    await backend.create_container("visible")
+
+    (pod,) = backend._core_api.created_specs
+    assert _sys_mounts(pod) == []
+    assert not pod.spec.volumes
 
 
 @pytest.mark.asyncio
