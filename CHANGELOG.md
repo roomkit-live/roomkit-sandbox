@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-11-17
+
+### Changed
+
+- **Kubernetes backend: a sandbox no longer sees the node's `/sys`.** Pods
+  mount an empty read-only tmpfs over `/sys`, so a command never reads the
+  node's device attributes. Reading some of them hard-freezes some boards: a
+  Rockchip RK3588 froze three times under an agent searching the whole
+  filesystem, taking every pod on it down. Tools that read hardware details
+  from `/sys` (`lscpu`) or cgroup limits from `/sys/fs/cgroup` no longer find
+  them. `KubernetesSandboxBackend(hide_host_sysfs=False)` keeps the previous
+  behaviour. The Docker backend is unchanged.
+
+### Fixed
+
+- **Kubernetes backend: a pod that ended no longer blocks its session.** A
+  sandbox pod never restarts, so once its node rebooted under it, it stayed
+  `Failed`, and `create_container` reused it on `AlreadyExists`, then failed
+  every later command of the session (`Pod … is in Failed state`) until
+  someone deleted it by hand. An ended pod (`Failed`, `Succeeded`) holding the
+  session's name is now deleted and replaced.
+
 ## [0.5.0] — 2026-10-10
 
 ### Changed
