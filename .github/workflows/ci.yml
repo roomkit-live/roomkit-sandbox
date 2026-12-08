@@ -53,6 +53,8 @@ jobs:
         with:
           version: "latest"
       - run: uv sync --dev --extra docker
+      - name: Build the sandbox image
+        run: make build
       - name: Pytest
         env:
           SANDBOX_E2E_DOCKER: "1"
