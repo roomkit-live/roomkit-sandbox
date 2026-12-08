@@ -85,16 +85,11 @@ def run_to_end(resp: Any, payload: str | None) -> ExecResult:
     """Send ``payload`` on the exec's stdin and read the exec until it closes."""
     if payload is not None:
         resp.write_stdin(payload)
-    stdout = ""
-    stderr = ""
     while resp.is_open():
         resp.update(timeout=1)
-        if resp.peek_stdout():
-            stdout += resp.read_stdout()
-        if resp.peek_stderr():
-            stderr += resp.read_stderr()
+    # Read once it has closed: the client keeps what each channel received.
     return ExecResult(
         exit_code=exit_code(resp.read_channel(_ERROR_CHANNEL)),
-        stdout=stdout,
-        stderr=stderr,
+        stdout=resp.read_stdout(),
+        stderr=resp.read_stderr(),
     )

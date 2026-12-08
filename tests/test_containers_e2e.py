@@ -4,7 +4,7 @@ What they hold (who reaps an orphan, what a full container answers) belongs to
 the container runtime, so no mock can show it. Each backend runs only when
 asked for::
 
-    SANDBOX_E2E_DOCKER=1 uv run pytest tests/test_containers_e2e.py
+    SANDBOX_E2E_DOCKER=1 uv run --extra docker pytest tests/test_containers_e2e.py
     SANDBOX_E2E_K8S_NAMESPACE=sandbox-e2e uv run pytest tests/test_containers_e2e.py
 
 Kubernetes uses the current kubeconfig context and creates its pods in the
@@ -15,6 +15,7 @@ another image.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 from uuid import uuid4
@@ -80,6 +81,12 @@ async def test_git_work_leaves_no_zombie(sandbox):
     assert worked.success, worked.error
 
     assert (await _bash(sandbox, COUNT_ZOMBIES)).output.strip() == "0"
+
+
+async def test_parallel_commands_leave_the_backend_working(sandbox):
+    for _ in range(20):
+        results = await asyncio.gather(*(_bash(sandbox, f"echo {n}") for n in range(4)))
+        assert [r.output for r in results] == ["0\n", "1\n", "2\n", "3\n"]
 
 
 async def test_a_command_that_does_not_exist_costs_nothing(sandbox, backend):

@@ -169,16 +169,10 @@ class MockStreamResp:
     def update(self, timeout=1):
         pass
 
-    def peek_stdout(self):
-        return bool(self._stdout)
-
     def read_stdout(self):
         out = self._stdout
         self._stdout = ""
         return out
-
-    def peek_stderr(self):
-        return bool(self._stderr)
 
     def read_stderr(self):
         err = self._stderr
@@ -190,8 +184,10 @@ class MockStream:
     def __init__(self, result=None):
         self._result = result or MockStreamResp()
         self.kwargs: dict = {}
+        self.apis: list = []
 
-    def stream(self, *args, **kwargs):
+    def stream(self, api_method, *args, **kwargs):
+        self.apis.append(api_method.__self__)
         self.kwargs = kwargs
         return self._result
 
@@ -200,6 +196,7 @@ class MockStream:
 def backend():
     b = KubernetesSandboxBackend(namespace="test")
     b._core_api = MockCoreApi()
+    b._new_exec_api = MockCoreApi
     b._stream = MockStream(MockStreamResp(stdout="hello\n", exit_code=0))
     return b
 
@@ -319,6 +316,16 @@ async def test_exec_command(backend):
     result = await backend.exec_command("sandbox-test", ["rtk", "ls"])
     assert result.exit_code == 0
     assert result.stdout == "hello\n"
+
+
+@pytest.mark.asyncio
+async def test_each_command_has_a_client_of_its_own(backend):
+    """``stream`` swaps its client's transport while it connects: two commands
+    that overlap on one client could leave it broken for good."""
+    await backend.exec_command("sandbox-test", ["ls"])
+    await backend.exec_command("sandbox-test", ["ls"])
+    first, second = backend._stream.apis
+    assert len({id(first), id(second), id(backend._core_api)}) == 3
 
 
 @pytest.mark.asyncio

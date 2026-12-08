@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   container and says so in the result (exit code 126): the files in it are gone
   and the next command gets a new one. A command that does not exist, a
   sandbox that is only busy, or a node out of reach never costs a container.
+- **Kubernetes backend: commands that run in parallel no longer break it.** They
+  shared one API client, whose transport the Kubernetes library swaps while it
+  connects. Two commands overlapping at the wrong moment left it broken, and
+  every later call of that backend failed with `Handshake status 200 OK` until
+  the process restarted. The end of a command's output could also be lost.
 - **Kubernetes backend: a command that did not start says why.** The result was
   `invalid literal for int() with base 10: '…'`; it is now the runtime's
   message. A connection cut before the command's status is an error that says so.

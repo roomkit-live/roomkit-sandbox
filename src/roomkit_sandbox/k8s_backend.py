@@ -111,6 +111,7 @@ class KubernetesSandboxBackend:
         self._hide_host_sysfs = hide_host_sysfs
         self._core_api: Any = None
         self._stream: Any = None
+        self._new_exec_api: Any = None
         self._session_pods: dict[str, str] = {}
 
     def _init_client(self) -> None:
@@ -169,6 +170,7 @@ class KubernetesSandboxBackend:
             client.Configuration.set_default(default_cfg)
 
         self._core_api = client.CoreV1Api()
+        self._new_exec_api = lambda: client.CoreV1Api(client.ApiClient())
         self._stream = stream
 
     async def create_container(
@@ -354,8 +356,11 @@ class KubernetesSandboxBackend:
         exec_cmd = wrap_command(cmd, workdir, reads_env=payload is not None)
 
         def _exec_blocking() -> ExecResult:
+            # A client of its own: ``stream`` swaps its client's transport for
+            # a websocket while it connects, so a client shared by two
+            # commands could keep the websocket and fail every later call.
             resp = self._stream.stream(
-                self._core_api.connect_get_namespaced_pod_exec,
+                self._new_exec_api().connect_get_namespaced_pod_exec,
                 container_id,
                 self._namespace,
                 command=exec_cmd,
