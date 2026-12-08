@@ -44,8 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   message. A connection cut before the command's status is an error that says so.
 - **Kubernetes backend: a pod being deleted is no longer reused.** It stays
   `Running` while it terminates, so a command sent in that window went to a pod
-  about to vanish. The session's next pod now waits for the name, and callers
-  waiting for the same name end up on the same pod.
+  about to vanish. The session's next pod now takes the name at once, even when
+  the old pod's node is down and cannot confirm its end, and callers waiting for
+  the same name end up on the same pod.
 
 ## [0.6.0] — 2026-11-17
 

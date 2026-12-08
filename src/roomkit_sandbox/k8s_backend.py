@@ -282,12 +282,14 @@ class KubernetesSandboxBackend:
         """Delete ``pod`` and return once its name no longer leads to it.
 
         By ``uid``, since the name is the session's: another caller may have
-        given it to a new pod, which is neither deleted nor waited for.
+        given it to a new pod, which is neither deleted nor waited for. With no
+        grace period, since the pod has ended or is being deleted: its node may
+        be down, and would never confirm that it is gone.
         """
         from kubernetes.client import V1DeleteOptions, V1Preconditions
 
         name, uid = pod.metadata.name, pod.metadata.uid
-        options = V1DeleteOptions(preconditions=V1Preconditions(uid=uid))
+        options = V1DeleteOptions(grace_period_seconds=0, preconditions=V1Preconditions(uid=uid))
         try:
             await asyncio.to_thread(
                 self._core_api.delete_namespaced_pod, name, self._namespace, body=options
@@ -313,13 +315,12 @@ class KubernetesSandboxBackend:
                     pod_name,
                     self._namespace,
                 )
-                if pod.status.phase == "Running":
-                    if pod.status.container_statuses:
-                        for cs in pod.status.container_statuses:
-                            if cs.name == "sandbox" and cs.ready:
-                                return
-                elif pod.status.phase in ("Failed", "Succeeded"):
-                    raise RuntimeError(f"Pod {pod_name} is in {pod.status.phase} state")
+                if _is_going(pod):
+                    raise RuntimeError(f"Pod {pod_name} has ended or is being deleted")
+                if pod.status.phase == "Running" and pod.status.container_statuses:
+                    for cs in pod.status.container_statuses:
+                        if cs.name == "sandbox" and cs.ready:
+                            return
             except Exception as e:
                 if "not found" not in str(e).lower():
                     raise

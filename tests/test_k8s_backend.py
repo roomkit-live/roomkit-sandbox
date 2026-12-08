@@ -77,6 +77,8 @@ class MockCoreApi:
         self.created_pods = []
         self.created_specs = []
         self.deleted_pods = []
+        self.deletion_error = None
+        self.on_a_dead_node = set()
         self._pods = {}
 
     def connect_get_namespaced_pod_exec(self, *args, **kwargs):
@@ -102,8 +104,13 @@ class MockCoreApi:
     def delete_namespaced_pod(self, name, namespace, body=None):
         if body is not None and body.preconditions.uid != self._pods[name].metadata.uid:
             raise Exception("(409) Reason: Conflict ... Precondition failed: UID in precondition")
+        if self.deletion_error is not None:
+            raise self.deletion_error
         self.deleted_pods.append(name)
-        self._pods.pop(name, None)
+        # A node that is down never confirms: only a deletion without grace ends.
+        if name not in self.on_a_dead_node or (body and body.grace_period_seconds == 0):
+            self._pods.pop(name, None)
+            self.on_a_dead_node.discard(name)
 
 
 # Final statuses as a real cluster sends them (k3s v1.34.3, containerd 2.1.5).
@@ -264,6 +271,42 @@ async def test_callers_waiting_for_one_name_converge_on_one_pod(backend):
 
     assert backend._core_api._pods["sandbox-going"] is new
     assert backend._core_api.created_pods == ["sandbox-going"]
+
+
+@pytest.mark.asyncio
+async def test_a_name_taken_while_it_was_awaited_is_not_an_error(backend, monkeypatch):
+    """Another caller creates the session's pod between the old one's end and
+    this caller's own creation."""
+    api = backend._core_api
+    api._pods["sandbox-going"] = MockPod("sandbox-going", deleting=True)
+    delete_and_wait = backend._delete_and_wait
+
+    async def beaten_to_it(pod):
+        await delete_and_wait(pod)
+        api._pods["sandbox-going"] = MockPod("sandbox-going")
+
+    monkeypatch.setattr(backend, "_delete_and_wait", beaten_to_it)
+
+    assert await backend.create_container("going") == "sandbox-going"
+    assert api.created_pods == []
+
+
+@pytest.mark.asyncio
+async def test_a_pod_on_a_dead_node_does_not_hold_its_sessions_name(backend):
+    api = backend._core_api
+    api._pods["sandbox-dead"] = MockPod("sandbox-dead", deleting=True)
+    api.on_a_dead_node.add("sandbox-dead")
+
+    await asyncio.wait_for(backend.create_container("dead"), timeout=5)
+
+    assert api.created_pods == ["sandbox-dead"]
+
+
+@pytest.mark.asyncio
+async def test_a_pod_deleted_before_it_was_ready_is_not_handed_over(backend):
+    backend._core_api._pods["sandbox-going"] = MockPod("sandbox-going", deleting=True)
+    with pytest.raises(RuntimeError, match="being deleted"):
+        await backend._wait_for_pod_ready("sandbox-going")
 
 
 @pytest.mark.asyncio
