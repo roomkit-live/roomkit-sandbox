@@ -14,7 +14,13 @@ import logging
 import threading
 from typing import Any
 
-from roomkit_sandbox._shared import DEFAULT_IMAGE, ContainerInfo, ExecResult
+from roomkit_sandbox._shared import (
+    DEFAULT_IMAGE,
+    OCI_EXEC_FAILED,
+    ContainerInfo,
+    ExecNotStartedError,
+    ExecResult,
+)
 
 logger = logging.getLogger("roomkit_sandbox.docker_backend")
 
@@ -23,6 +29,16 @@ __all__ = ["DockerSandboxBackend", "ContainerInfo", "ExecResult", "DEFAULT_IMAGE
 
 DEFAULT_MEMORY_LIMIT = "1g"
 DEFAULT_CPU_COUNT = 1
+
+#: The exit codes Docker gives an exec its runtime could not start.
+_NOT_STARTED_CODES = frozenset({126, 127, 128})
+
+
+def _raise_if_not_started(result: ExecResult) -> None:
+    """Docker reports a command it could not start as one that ran: the
+    runtime's message is its output, with an exit code a shell also uses."""
+    if result.exit_code in _NOT_STARTED_CODES and result.stdout.startswith(OCI_EXEC_FAILED):
+        raise ExecNotStartedError(result.stdout.strip())
 
 
 class DockerSandboxBackend:
@@ -112,7 +128,11 @@ class DockerSandboxBackend:
         env: dict[str, str] | None = None,
         timeout: int = 30,
     ) -> ExecResult:
-        """Execute a command in a running container."""
+        """Execute a command in a running container.
+
+        Raises :class:`~roomkit_sandbox.ExecNotStartedError` when the runtime
+        could not start it.
+        """
         client = self._get_client()
         container = await asyncio.to_thread(client.containers.get, container_id)
 
@@ -131,10 +151,12 @@ class DockerSandboxBackend:
                 stderr=stderr,
             )
 
-        return await asyncio.wait_for(
+        result = await asyncio.wait_for(
             asyncio.to_thread(_run),
             timeout=timeout,
         )
+        _raise_if_not_started(result)
+        return result
 
     async def container_exists(self, container_id: str) -> bool:
         """Check if a container exists and is running."""

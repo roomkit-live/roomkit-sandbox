@@ -23,6 +23,16 @@ logger = logging.getLogger("roomkit_sandbox.k8s")
 _ENDED_PHASES = frozenset({"Failed", "Succeeded"})
 
 
+def _is_going(pod: Any) -> bool:
+    """Whether the pod has ended or is being deleted: it serves no new command."""
+    return pod.status.phase in _ENDED_PHASES or pod.metadata.deletion_timestamp is not None
+
+
+def _is_usable(pod: Any) -> bool:
+    """Whether the pod is running and nobody is deleting it."""
+    return pod.status.phase == "Running" and pod.metadata.deletion_timestamp is None
+
+
 def _hidden_sysfs() -> tuple[list[Any], list[Any]]:
     """The volume and mount that put an empty read-only tmpfs over ``/sys``.
 
@@ -235,9 +245,10 @@ class KubernetesSandboxBackend:
     async def _create_pod(self, pod: Any) -> None:
         """Create ``pod``, or keep the live pod that already holds its name.
 
-        A pod that holds the name but has ended is replaced: a sandbox pod never
-        restarts, so once its node rebooted under it, it stays ``Failed`` for
-        good, and reusing it failed every later command of its session.
+        A pod that holds the name but has ended, or is being deleted, is
+        replaced: a sandbox pod never restarts, so once its node rebooted under
+        it, it stays ``Failed`` for good, and reusing it failed every later
+        command of its session.
         """
         name = pod.metadata.name
         try:
@@ -246,37 +257,49 @@ class KubernetesSandboxBackend:
         except Exception as e:
             if "AlreadyExists" not in str(e):
                 raise
-        phase = await self._phase(name)
-        if phase not in _ENDED_PHASES:
+        holder = await self._read_pod(name)
+        if holder is not None and not _is_going(holder):
             logger.warning("Pod %s already exists, reusing", name)
             return
-        logger.warning("Pod %s has ended (%s), replacing it", name, phase)
-        await self._delete_and_wait(name)
-        await asyncio.to_thread(self._core_api.create_namespaced_pod, self._namespace, pod)
+        if holder is not None:
+            logger.warning("Pod %s has ended or is being deleted, replacing it", name)
+            await self._delete_and_wait(holder)
+        # Another caller may have waited for the same name and taken it first.
+        await self._create_pod(pod)
 
-    async def _phase(self, pod_name: str) -> str | None:
-        """The pod's phase, or ``None`` once it is gone."""
+    async def _read_pod(self, pod_name: str) -> Any | None:
+        """The pod, or ``None`` once it is gone."""
         try:
-            pod = await asyncio.to_thread(
+            return await asyncio.to_thread(
                 self._core_api.read_namespaced_pod, pod_name, self._namespace
             )
         except Exception as e:
             if "not found" in str(e).lower():
                 return None
             raise
-        return pod.status.phase
 
-    async def _delete_and_wait(self, pod_name: str, timeout: int = 60) -> None:
-        """Delete ``pod_name`` and return once the name is free again."""
+    async def _delete_and_wait(self, pod: Any, timeout: int = 60) -> None:
+        """Delete ``pod`` and return once its name no longer leads to it.
+
+        By ``uid``, since the name is the session's: another caller may have
+        given it to a new pod, which is neither deleted nor waited for.
+        """
+        from kubernetes.client import V1DeleteOptions, V1Preconditions
+
+        name, uid = pod.metadata.name, pod.metadata.uid
+        options = V1DeleteOptions(preconditions=V1Preconditions(uid=uid))
         try:
-            await asyncio.to_thread(self._core_api.delete_namespaced_pod, pod_name, self._namespace)
+            await asyncio.to_thread(
+                self._core_api.delete_namespaced_pod, name, self._namespace, body=options
+            )
         except Exception as e:
-            if "not found" not in str(e).lower():
+            reason = str(e).lower()
+            if "not found" not in reason and "precondition failed" not in reason:
                 raise
         start = time.monotonic()
-        while await self._phase(pod_name) is not None:
+        while (holder := await self._read_pod(name)) is not None and holder.metadata.uid == uid:
             if time.monotonic() - start > timeout:
-                raise TimeoutError(f"Pod {pod_name} still present {timeout}s after deletion")
+                raise TimeoutError(f"Pod {name} still present {timeout}s after deletion")
             await asyncio.sleep(1)
 
     async def _wait_for_pod_ready(self, pod_name: str, timeout: int = 60) -> None:
@@ -320,6 +343,10 @@ class KubernetesSandboxBackend:
         base64 line that the wrapper reads, exports, then runs the command with
         stdin from ``/dev/null``. A value in the command would reach the API
         server's request log and the wrapping shell's command line (``ps``).
+
+        Raises :class:`~roomkit_sandbox.ExecNotStartedError` when the runtime
+        could not start the command. A node or an API server that cannot be
+        reached raises something else: it says nothing about the pod.
         """
         self._init_client()
 
@@ -355,7 +382,7 @@ class KubernetesSandboxBackend:
                 container_id,
                 self._namespace,
             )
-            return pod.status.phase == "Running"
+            return _is_usable(pod)
         except Exception:
             return False
 
@@ -375,7 +402,7 @@ class KubernetesSandboxBackend:
                 label_selector=f"session={safe_session},managed-by=roomkit-sandbox",
             )
             for pod in pods.items:
-                if pod.status.phase == "Running":
+                if _is_usable(pod):
                     self._session_pods[session_id] = pod.metadata.name
                     return pod.metadata.name
         except Exception as e:

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `ExecNotStartedError`, which `exec_command` of the Docker and Kubernetes
+  backends raises when the container's runtime could not start the command. The
+  Docker backend used to return the runtime's message as the command's output,
+  with exit code 126 to 128. A custom backend can raise it to get the same
+  replacement of a stuck container.
+
 ### Fixed
 
 - **No more zombies filling a sandbox, on Docker and Kubernetes.** The process a
@@ -18,6 +26,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their process namespace with the pause container, which reaps them. The image
   is unchanged. A pod is also deleted in about a second instead of thirty.
   Containers created before the upgrade keep the old behaviour.
+- **A sandbox that no longer starts any command is replaced.** It stayed
+  `Running`, so every later command of its session went to it and failed. When
+  the runtime cannot start a command, the executor now tries a trivial one, for
+  as long as a command is allowed to run. If none starts, it deletes the
+  container and says so in the result (exit code 126): the files in it are gone
+  and the next command gets a new one. A command that does not exist, a
+  sandbox that is only busy, or a node out of reach never costs a container.
+- **Kubernetes backend: a command that did not start says why.** The result was
+  `invalid literal for int() with base 10: '…'`; it is now the runtime's
+  message. A connection cut before the command's status is an error that says so.
+- **Kubernetes backend: a pod being deleted is no longer reused.** It stays
+  `Running` while it terminates, so a command sent in that window went to a pod
+  about to vanish. The session's next pod now waits for the name, and callers
+  waiting for the same name end up on the same pod.
 
 ## [0.6.0] — 2026-11-17
 

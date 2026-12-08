@@ -6,7 +6,19 @@ from types import SimpleNamespace
 
 import pytest
 
+from roomkit_sandbox import ExecNotStartedError
 from roomkit_sandbox.docker_backend import DockerSandboxBackend
+
+# As Docker 29.8 reports them: the runtime's message is the command's output.
+NO_PROCESS_SLOT = (
+    b"OCI runtime exec failed: exec failed: unable to start container process: error executing "
+    b"setns process: exit status 1; runc init error(s): nsexec-0[1780363]: unable to spawn "
+    b"stage-1: Resource temporarily unavailable\r\n"
+)
+NO_SUCH_EXECUTABLE = (
+    b"OCI runtime exec failed: exec failed: unable to start container process: exec: "
+    b'"nosuchbinary": executable file not found in $PATH\r\n'
+)
 
 
 class FakeContainers:
@@ -40,3 +52,22 @@ async def test_orphaned_processes_have_a_parent_that_reaps_them(backend, contain
     """``tail`` as PID 1 reaps nothing: every orphan would stay a zombie."""
     await backend.create_container("reaped")
     assert containers.run_kwargs["init"] is True
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "message"), [(128, NO_PROCESS_SLOT), (127, NO_SUCH_EXECUTABLE)]
+)
+async def test_a_command_that_did_not_start_says_so_in_full(
+    backend, containers, exit_code, message
+):
+    containers.answer = SimpleNamespace(exit_code=exit_code, output=(message, None))
+    with pytest.raises(ExecNotStartedError) as raised:
+        await backend.exec_command("c1", ["echo", "hello"])
+    assert str(raised.value) == message.decode().strip()
+
+
+async def test_a_shell_that_found_no_command_did_start(backend, containers):
+    """Positive control: 127 is also what a shell answers."""
+    containers.answer = SimpleNamespace(exit_code=127, output=(None, b"sh: nope: not found\n"))
+    result = await backend.exec_command("c1", ["sh", "-c", "nope"])
+    assert (result.exit_code, result.stderr) == (127, "sh: nope: not found\n")

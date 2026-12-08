@@ -8,13 +8,17 @@ channels of the websocket the Kubernetes client opened.
 from __future__ import annotations
 
 import base64
+import json
 import re
 import shlex
 from typing import Any
 
-from roomkit_sandbox._shared import ExecResult
+from roomkit_sandbox._shared import OCI_EXEC_FAILED, ExecNotStartedError, ExecResult
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+#: The websocket channel that carries an exec's final status.
+_ERROR_CHANNEL = 3
 
 
 def env_payload(env: dict[str, str]) -> str:
@@ -53,6 +57,30 @@ def wrap_command(cmd: list[str], workdir: str, *, reads_env: bool) -> list[str]:
     return ["sh", "-c", " && ".join(parts)]
 
 
+def exit_code(raw_status: str) -> int:
+    """The exit code an exec's final status carries.
+
+    Raises when it carries none, with the whole message. The client's own
+    ``returncode`` expects a number there and fails on the message instead.
+    """
+    if not raw_status:
+        raise ConnectionError("The exec connection closed before the command's status arrived")
+    try:
+        status = json.loads(raw_status)
+    except ValueError:
+        raise RuntimeError(raw_status) from None
+    if status.get("status") == "Success":
+        return 0
+    causes = (status.get("details") or {}).get("causes") or []
+    for cause in causes:
+        if cause.get("reason") == "ExitCode":
+            return int(cause["message"])
+    message = status.get("message") or raw_status
+    if OCI_EXEC_FAILED in message:
+        raise ExecNotStartedError(message)
+    raise RuntimeError(message)
+
+
 def run_to_end(resp: Any, payload: str | None) -> ExecResult:
     """Send ``payload`` on the exec's stdin and read the exec until it closes."""
     if payload is not None:
@@ -66,7 +94,7 @@ def run_to_end(resp: Any, payload: str | None) -> ExecResult:
         if resp.peek_stderr():
             stderr += resp.read_stderr()
     return ExecResult(
-        exit_code=resp.returncode or 0,
+        exit_code=exit_code(resp.read_channel(_ERROR_CHANNEL)),
         stdout=stdout,
         stderr=stderr,
     )

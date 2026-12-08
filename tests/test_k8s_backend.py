@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import json
 import shlex
+from datetime import UTC, datetime
+from uuid import uuid4
 
 import pytest
 
+from roomkit_sandbox import ExecNotStartedError
 from roomkit_sandbox.k8s_backend import (
     KubernetesSandboxBackend,
     _k8s_label,
@@ -49,13 +54,15 @@ class MockContainerStatus:
 
 
 class MockPodMetadata:
-    def __init__(self, name="test-pod"):
+    def __init__(self, name="test-pod", deleting=False):
         self.name = name
+        self.uid = str(uuid4())
+        self.deletion_timestamp = datetime.now(UTC) if deleting else None
 
 
 class MockPod:
-    def __init__(self, name="test-pod", phase="Running", ready=True):
-        self.metadata = MockPodMetadata(name)
+    def __init__(self, name="test-pod", phase="Running", ready=True, deleting=False):
+        self.metadata = MockPodMetadata(name, deleting)
         self.status = MockPodStatus(phase, ready)
 
 
@@ -91,21 +98,68 @@ class MockCoreApi:
     def list_namespaced_pod(self, namespace, label_selector=""):
         return MockPodList(list(self._pods.values()))
 
-    def delete_namespaced_pod(self, name, namespace):
+    def delete_namespaced_pod(self, name, namespace, body=None):
+        if body is not None and body.preconditions.uid != self._pods[name].metadata.uid:
+            raise Exception("(409) Reason: Conflict ... Precondition failed: UID in precondition")
         self.deleted_pods.append(name)
         self._pods.pop(name, None)
 
 
+# Final statuses as a real cluster sends them (k3s v1.34.3, containerd 2.1.5).
+def _exited(code):
+    if code == 0:
+        return '{"metadata":{},"status":"Success"}'
+    message = f"command terminated with exit code {code}"
+    return json.dumps(
+        {
+            "metadata": {},
+            "status": "Failure",
+            "message": f"command terminated with non-zero exit code: {message}",
+            "reason": "NonZeroExitCode",
+            "details": {"causes": [{"reason": "ExitCode", "message": str(code)}]},
+        }
+    )
+
+
+def _internal_error(message):
+    return json.dumps(
+        {
+            "metadata": {},
+            "status": "Failure",
+            "message": f"Internal error occurred: {message}",
+            "reason": "InternalError",
+            "details": {"causes": [{"message": message}]},
+            "code": 500,
+        }
+    )
+
+
+NO_PROCESS_SLOT = (
+    "error executing command in container: failed to exec in container: failed to start exec "
+    '"a2d31bd4": OCI runtime exec failed: exec failed: unable to start container process: error '
+    "executing setns process: exit status 1; runc init error(s): nsexec-0[2689]: unable to spawn "
+    "stage-1: Resource temporarily unavailable"
+)
+NODE_UNREACHABLE = (
+    'error sending request: Post "https://172.20.0.3:10250/exec/sbx/sandbox-cut/sandbox": '
+    "proxy error from 127.0.0.1:6443 while dialing 172.20.0.3:10250, code 502: 502 Bad Gateway"
+)
+
+
 class MockStreamResp:
-    def __init__(self, stdout="", stderr="", exit_code=0):
+    def __init__(self, stdout="", stderr="", exit_code=0, status=None):
         self._stdout = stdout
         self._stderr = stderr
-        self.returncode = exit_code
+        self._status = _exited(exit_code) if status is None else status
         self._open = True
         self.stdin_written: list[str] = []
 
     def write_stdin(self, data):
         self.stdin_written.append(data)
+
+    def read_channel(self, channel):
+        assert channel == 3
+        return self._status
 
     def is_open(self):
         was_open = self._open
@@ -182,6 +236,36 @@ async def test_a_live_pod_holding_the_name_is_reused(backend):
 
     assert backend._core_api.created_pods == ["sandbox-twice"]
     assert backend._core_api.deleted_pods == []
+
+
+@pytest.mark.asyncio
+async def test_a_pod_being_deleted_serves_no_session(backend):
+    """It stays ``Running`` for its whole grace period: the session neither
+    finds it nor reuses it, and its next pod waits for the name."""
+    backend._core_api._pods["sandbox-going"] = MockPod("sandbox-going", deleting=True)
+
+    assert not await backend.container_exists("sandbox-going")
+    assert await backend.find_container("going") is None
+
+    assert await backend.create_container("going") == "sandbox-going"
+    assert backend._core_api.created_pods == ["sandbox-going"]
+    assert await backend.container_exists("sandbox-going")
+
+
+@pytest.mark.asyncio
+async def test_callers_waiting_for_one_name_converge_on_one_pod(backend):
+    """Two agents of one session replace the pod that is going: whoever comes
+    second, with the old pod in hand, leaves the new one alone."""
+    old = MockPod("sandbox-going", deleting=True)
+    backend._core_api._pods["sandbox-going"] = old
+    await backend.create_container("going")
+    new = backend._core_api._pods["sandbox-going"]
+
+    await asyncio.wait_for(backend._delete_and_wait(old), timeout=5)
+    await backend.create_container("going")
+
+    assert backend._core_api._pods["sandbox-going"] is new
+    assert backend._core_api.created_pods == ["sandbox-going"]
 
 
 @pytest.mark.asyncio
@@ -278,6 +362,39 @@ async def test_exec_command_failure(backend):
     result = await backend.exec_command("sandbox-test", ["rtk", "read", "/bad"])
     assert result.exit_code == 1
     assert result.stderr == "error"
+
+
+@pytest.mark.asyncio
+async def test_a_command_that_did_not_start_says_so_in_full(backend):
+    backend._stream = MockStream(MockStreamResp(status=_internal_error(NO_PROCESS_SLOT)))
+    with pytest.raises(ExecNotStartedError) as raised:
+        await backend.exec_command("sandbox-test", ["echo", "hello"])
+    assert NO_PROCESS_SLOT in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_node_is_not_a_command_that_did_not_start(backend):
+    """Same channel, same ``InternalError``: only the runtime's own words say
+    that the pod refused the command."""
+    backend._stream = MockStream(MockStreamResp(status=_internal_error(NODE_UNREACHABLE)))
+    with pytest.raises(RuntimeError) as raised:
+        await backend.exec_command("sandbox-test", ["echo", "hello"])
+    assert not isinstance(raised.value, ExecNotStartedError)
+    assert NODE_UNREACHABLE in str(raised.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "error", "said"),
+    [
+        ("", ConnectionError, "before the command's status"),
+        ("not a status", RuntimeError, "not a status"),
+    ],
+)
+async def test_an_exec_without_a_readable_status_is_an_error(backend, status, error, said):
+    backend._stream = MockStream(MockStreamResp(status=status))
+    with pytest.raises(error, match=said):
+        await backend.exec_command("sandbox-test", ["echo", "hello"])
 
 
 @pytest.mark.asyncio

@@ -157,6 +157,34 @@ SMOLBSD_DIR=~/smolBSD uv run pytest tests/test_smolbsd_e2e.py
 
 ---
 
+## A sandbox that stops working
+
+A container can stay up and no longer start anything, for instance when its
+processes reach the limit the node sets. Docker and Kubernetes backends then
+raise `ExecNotStartedError`, and the executor:
+
+1. tries a trivial command, for as long as a command is allowed to run
+   (`timeout`), since a running command can hold every process slot for a while;
+2. keeps the container if it starts: the command itself was at fault;
+3. otherwise deletes the container. The result has exit code 126 and says that
+   the files in it are gone. The next command gets a new container.
+
+A node or an API server out of reach is reported as it is, and deletes nothing.
+This relies on containerd's wording (`OCI runtime exec failed`), so on another
+runtime (CRI-O) the error is reported and the container is kept.
+
+The SmolBSD backend has its own recovery: it stops a VM whose runner no longer
+answers, and the next one boots on the same workspace disk.
+
+**Tests against real containers:**
+
+```bash
+SANDBOX_E2E_DOCKER=1 uv run --extra docker pytest tests/test_containers_e2e.py
+SANDBOX_E2E_K8S_NAMESPACE=my-namespace uv run pytest tests/test_containers_e2e.py
+```
+
+---
+
 ## Comparison
 
 | | Docker | Kubernetes | SmolBSD |

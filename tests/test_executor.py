@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from roomkit.sandbox.tools import SANDBOX_TOOL_PREFIX, SANDBOX_TOOL_SCHEMAS
 
-from roomkit_sandbox import ContainerSandboxExecutor
+from roomkit_sandbox import ContainerSandboxExecutor, ExecNotStartedError
+from roomkit_sandbox import executor as executor_module
 from roomkit_sandbox._shared import ExecResult
 
 
@@ -152,3 +155,131 @@ async def test_per_call_env_reaches_a_reused_container(backend):
     await executor.execute("bash", {"command": "gh auth status"}, env={"TOKEN": "rotated"})
     assert len(backend.created) == 1
     assert backend.last_env == {"TOKEN": "rotated"}
+
+
+class StuckBackend(MockBackend):
+    """Containers that answer from a script: each exec takes the next answer,
+    an exception to raise or ``None`` for a success. The last one repeats."""
+
+    def __init__(self, *answers) -> None:
+        super().__init__()
+        self.answers = list(answers)
+        self.deleted: list[str] = []
+        self.deletes = True
+
+    async def exec_command(self, container_id, cmd, **kwargs):
+        result = await super().exec_command(container_id, cmd, **kwargs)
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        await asyncio.sleep(0)  # concurrent execs overlap, as real ones do
+        if answer is not None:
+            raise answer
+        return result
+
+    async def create_container(self, session_id, labels=None, env=None):
+        if self.deleted:  # a new container starts commands
+            self.answers = [None]
+        return await super().create_container(session_id, labels, env)
+
+    async def delete_container(self, container_id):
+        self.deleted.append(container_id)
+        if self.deletes:
+            await super().delete_container(container_id)
+
+
+NOT_STARTED = ExecNotStartedError("OCI runtime exec failed: Resource temporarily unavailable")
+
+
+@pytest.fixture
+def impatient(monkeypatch):
+    """An executor builder whose patience is one second, probed every 10 ms."""
+    monkeypatch.setattr(executor_module, "_PROBE_INTERVAL", 0.01)
+    return lambda backend, **kwargs: ContainerSandboxExecutor(
+        backend=backend, session_id="stuck", timeout=1, **kwargs
+    )
+
+
+async def test_a_container_that_starts_no_command_is_replaced(impatient):
+    backend = StuckBackend(NOT_STARTED)
+    executor = impatient(backend)
+
+    failed = await executor.execute("bash", {"command": "echo hello"})
+
+    assert backend.deleted == ["mock-stuck"]
+    assert failed.exit_code == 126
+    # The agent has to know its files are gone, and why.
+    assert "new, empty sandbox" in failed.error
+    assert str(NOT_STARTED) in failed.error
+
+    assert (await executor.execute("bash", {"command": "echo hello"})).success
+    assert backend.created == ["mock-stuck", "mock-stuck"]
+
+
+async def test_a_command_that_cannot_start_does_not_cost_its_container(impatient):
+    """No such executable: the runtime refuses it in the same words, and the
+    container starts everything else."""
+    backend = StuckBackend(ExecNotStartedError("executable file not found in $PATH"), None)
+
+    result = await impatient(backend).execute("bash", {"command": "echo hello"})
+
+    assert backend.deleted == []
+    assert (result.exit_code, result.error) == (126, "executable file not found in $PATH")
+
+
+async def test_a_container_that_is_only_busy_is_kept(impatient):
+    """A running command held every process slot, then ended."""
+    backend = StuckBackend(NOT_STARTED, NOT_STARTED, NOT_STARTED, None)
+
+    result = await impatient(backend).execute("bash", {"command": "echo hello"})
+
+    assert backend.deleted == []
+    assert result.error == str(NOT_STARTED)
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        (RuntimeError("502 Bad Gateway"),),
+        (NOT_STARTED, RuntimeError("502 Bad Gateway")),
+        (NOT_STARTED, TimeoutError()),
+    ],
+    ids=["on-the-command", "on-the-check", "check-times-out"],
+)
+async def test_a_container_out_of_reach_is_never_deleted(impatient, answers):
+    backend = StuckBackend(*answers)
+
+    result = await impatient(backend).execute("bash", {"command": "echo hello"})
+
+    assert backend.deleted == []
+    assert result.error == str(answers[0])
+
+
+async def test_concurrent_calls_discard_a_stuck_container_once(impatient):
+    """The calls that failed beside the one that discarded it find it gone, and
+    touch neither it nor the container that takes its place."""
+    backend = StuckBackend(None, NOT_STARTED)
+    executor = impatient(backend)
+    await executor.execute("ls", {})
+
+    results = await asyncio.gather(*(executor.execute("ls", {}) for _ in range(3)))
+
+    assert backend.deleted == ["mock-stuck"]
+    assert sum("new, empty sandbox" in r.error for r in results) == 1
+    assert all(str(NOT_STARTED) in r.error for r in results)
+
+
+async def test_a_deletion_that_failed_is_not_announced(impatient):
+    backend = StuckBackend(NOT_STARTED)
+    backend.deletes = False
+
+    result = await impatient(backend).execute("ls", {})
+
+    assert backend.deleted == ["mock-stuck"]
+    assert result.error == str(NOT_STARTED)
+
+
+async def test_a_setup_command_that_cannot_start_does_not_stop_the_others(impatient):
+    backend = StuckBackend(NOT_STARTED, None)
+    executor = impatient(backend, setup_commands=["nosuchbinary", "git init"])
+
+    assert (await executor.execute("ls", {})).success
+    assert [cmd for _, cmd in backend.executed][:2] == [["nosuchbinary"], ["git", "init"]]

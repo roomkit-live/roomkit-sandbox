@@ -6,6 +6,23 @@ from dataclasses import dataclass
 
 DEFAULT_IMAGE = "ghcr.io/roomkit-live/sandbox:latest"
 
+#: What containerd writes when the OCI runtime (runc, crun...) could not start a
+#: process in a container, under Docker and under Kubernetes alike. Nothing else
+#: tells that failure from a node that cannot be reached: the Kubernetes API
+#: reports both as an ``InternalError``.
+OCI_EXEC_FAILED = "OCI runtime exec failed"
+
+
+class ExecNotStartedError(RuntimeError):
+    """The container's runtime could not start the command: it never ran.
+
+    The command may be at fault (no such executable) or the container (no
+    process slot left). A backend raises it from ``exec_command`` only on the
+    runtime's own refusal, never because the runtime could not be reached:
+    :class:`~roomkit_sandbox.ContainerSandboxExecutor` discards a container
+    that keeps answering this way.
+    """
+
 
 @dataclass
 class ExecResult:

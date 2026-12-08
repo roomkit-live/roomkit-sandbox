@@ -30,10 +30,24 @@ from typing import Any, Protocol, runtime_checkable
 from roomkit.sandbox import SandboxExecutor, SandboxResult
 from roomkit.sandbox.tools import SANDBOX_TOOL_SCHEMAS
 
-from roomkit_sandbox._shared import DEFAULT_IMAGE, ContainerInfo, ExecResult
+from roomkit_sandbox._shared import DEFAULT_IMAGE, ContainerInfo, ExecNotStartedError, ExecResult
 from roomkit_sandbox.commands import CommandBuilder, RtkCommandBuilder
 
 logger = logging.getLogger("roomkit_sandbox")
+
+#: Exit code of a command the runtime could not start (the shell's convention
+#: for a command it found and could not run).
+_NOT_STARTED_EXIT_CODE = 126
+
+#: Seconds between two attempts to start a trivial command in a container that
+#: just refused one.
+_PROBE_INTERVAL = 2.0
+
+_DISCARDED = (
+    "The sandbox could no longer start any command, so it was discarded with everything "
+    "in it: files, clones, installed packages. This command did not run. The next one "
+    "gets a new, empty sandbox. Cause: "
+)
 
 
 @runtime_checkable
@@ -41,7 +55,10 @@ class ContainerBackendProtocol(Protocol):
     """Minimal interface for container backends.
 
     ``exec_command`` must return an object with ``exit_code: int``,
-    ``stdout: str``, and ``stderr: str`` attributes.
+    ``stdout: str``, and ``stderr: str`` attributes. It may raise
+    :class:`~roomkit_sandbox.ExecNotStartedError` when the container could not
+    start the command: the executor then checks whether the container still
+    starts any, and deletes it when it does not.
 
     ``list_containers`` is the inventory verb: every container this backend
     manages, narrowed by an exact-match label filter. The executor itself
@@ -147,25 +164,71 @@ class ContainerSandboxExecutor(SandboxExecutor):
                 env=self._env,
             )
             self._container_id = container_id
+            await self._run_setup(container_id)
+            return container_id
 
-            # Run setup commands (e.g. git clone)
-            for cmd_str in self._setup_commands:
-                logger.info("Running setup: %s", cmd_str[:80])
-                cmd = shlex.split(cmd_str)
+    async def _run_setup(self, container_id: str) -> None:
+        """Run the setup commands (e.g. a git clone) in a new container."""
+        for cmd_str in self._setup_commands:
+            logger.info("Running setup: %s", cmd_str[:80])
+            try:
                 result = await self._backend.exec_command(
                     container_id,
-                    cmd,
+                    shlex.split(cmd_str),
                     workdir=self._workdir,
                     timeout=self._timeout,
                 )
-                if result.exit_code != 0:
-                    logger.warning(
-                        "Setup command failed (exit %d): %s",
-                        result.exit_code,
-                        result.stderr[:200],
-                    )
+            except ExecNotStartedError as exc:
+                logger.warning("Setup command did not start: %s", exc)
+                continue
+            if result.exit_code != 0:
+                logger.warning(
+                    "Setup command failed (exit %d): %s",
+                    result.exit_code,
+                    result.stderr[:200],
+                )
 
-            return container_id
+    async def _starts_commands(self, container_id: str) -> bool:
+        """Whether the container starts a trivial command, given time to recover.
+
+        A command still running can hold every process slot and release them
+        when it ends, so the container gets as long as a command is given. The
+        probe runs from ``/``: a working directory that is gone is not a
+        container that is stuck.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._timeout
+        while True:
+            try:
+                await self._backend.exec_command(
+                    container_id, ["true"], workdir="/", timeout=self._timeout
+                )
+                return True
+            except ExecNotStartedError:
+                if loop.time() >= deadline:
+                    return False
+            await asyncio.sleep(_PROBE_INTERVAL)
+
+    async def _discard_if_stuck(self, container_id: str) -> bool:
+        """Delete the container if it no longer starts any command.
+
+        ``True`` once it is gone. A container whose check fails is kept: one
+        that cannot be reached is not known to be stuck.
+        """
+        async with self._lock:
+            if self._container_id != container_id:
+                return False  # a concurrent call already let go of it
+            try:
+                if await self._starts_commands(container_id):
+                    return False
+            except Exception:
+                logger.warning("Could not check sandbox %s", container_id[:12], exc_info=True)
+                return False
+            logger.error("Sandbox %s starts no command, discarding it", container_id)
+            await self._backend.delete_container(container_id)
+            self._container_id = None
+            # ``delete_container`` logs a failure rather than raising it.
+            return not await self._backend.container_exists(container_id)
 
     async def execute(
         self,
@@ -209,6 +272,12 @@ class ContainerSandboxExecutor(SandboxExecutor):
             return SandboxResult(
                 exit_code=124,
                 error=f"Command timed out after {timeout}s",
+            )
+        except ExecNotStartedError as exc:
+            discarded = await self._discard_if_stuck(container_id)
+            return SandboxResult(
+                exit_code=_NOT_STARTED_EXIT_CODE,
+                error=f"{_DISCARDED}{exc}" if discarded else str(exc),
             )
         except Exception as exc:
             logger.exception("Sandbox command failed: %s", command)
