@@ -28,13 +28,20 @@ class FakeContainers:
     def __init__(self) -> None:
         self.run_kwargs: dict = {}
         self.answer = SimpleNamespace(exit_code=0, output=(b"hello\n", None))
+        self.removal: Exception | None = None
+        self.removed: list[str] = []
 
     def run(self, **kwargs):
         self.run_kwargs = kwargs
         return SimpleNamespace(id="c1", short_id="c1")
 
     def get(self, container_id):
-        return SimpleNamespace(exec_run=lambda *args, **kwargs: self.answer)
+        def remove(force):
+            if self.removal is not None:
+                raise self.removal
+            self.removed.append(container_id)
+
+        return SimpleNamespace(exec_run=lambda *args, **kwargs: self.answer, remove=remove)
 
 
 @pytest.fixture
@@ -74,3 +81,37 @@ async def test_a_shell_that_found_no_command_did_start(backend, containers):
     containers.answer = SimpleNamespace(exit_code=127, output=(None, b"sh: nope: not found\n"))
     result = await backend.exec_command("c1", ["sh", "-c", "nope"])
     assert (result.exit_code, result.stderr) == (127, "sh: nope: not found\n")
+
+
+async def test_a_command_that_prints_the_runtimes_words_did_start(backend, containers):
+    """Positive control: reading a log that quotes the error is not the error."""
+    containers.answer = SimpleNamespace(exit_code=0, output=(NO_PROCESS_SLOT, None))
+    assert (await backend.exec_command("c1", ["cat", "log"])).stdout == NO_PROCESS_SLOT.decode()
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "stderr", "starved"),
+    [
+        (2, b"sh: can't fork: Resource temporarily unavailable\n", True),
+        (2, b"sh: 0: Cannot fork\n", True),
+        (1, b"fork/exec /usr/bin/git: resource temporarily unavailable\n", True),
+        (0, b"sh: can't fork: Resource temporarily unavailable\n", False),
+        (1, b"No such file or directory\n", False),
+    ],
+)
+async def test_a_command_refused_a_process_says_so(backend, containers, exit_code, stderr, starved):
+    containers.answer = SimpleNamespace(exit_code=exit_code, output=(None, stderr))
+    result = await backend.exec_command("c1", ["sh", "-c", "ls | head"])
+    assert result.out_of_processes is starved
+
+
+async def test_a_deletion_reports_what_it_could_not_remove(backend, containers):
+    await backend.delete_container("c1")
+    assert containers.removed == ["c1"]
+
+    containers.removal = Exception("404 Client Error: Not Found (No such container: c1)")
+    await backend.delete_container("c1")
+
+    containers.removal = Exception("500 Server Error")
+    with pytest.raises(Exception, match="500 Server Error"):
+        await backend.delete_container("c1")

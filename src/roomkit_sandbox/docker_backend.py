@@ -21,6 +21,7 @@ from roomkit_sandbox._shared import (
     ContainerInfo,
     ExecNotStartedError,
     ExecResult,
+    container_result,
 )
 
 logger = logging.getLogger("roomkit_sandbox.docker_backend")
@@ -145,7 +146,7 @@ class DockerSandboxBackend:
             )
             stdout = (result.output[0] or b"").decode(errors="replace") if result.output else ""
             stderr = (result.output[1] or b"").decode(errors="replace") if result.output else ""
-            return ExecResult(
+            return container_result(
                 exit_code=result.exit_code or 0,
                 stdout=stdout,
                 stderr=stderr,
@@ -204,12 +205,12 @@ class DockerSandboxBackend:
         ]
 
     async def delete_container(self, container_id: str) -> None:
-        """Stop and remove a container."""
+        """Kill and remove a container, unless it is already gone."""
         client = self._get_client()
         try:
             container = await asyncio.to_thread(client.containers.get, container_id)
-            await asyncio.to_thread(container.stop, timeout=5)
             await asyncio.to_thread(container.remove, force=True)
-            logger.info("Removed sandbox container %s", container_id[:12])
-        except Exception:
-            logger.warning("Failed to remove container %s", container_id[:12], exc_info=True)
+        except Exception as e:
+            if "no such container" not in str(e).lower():
+                raise
+        logger.info("Removed sandbox container %s", container_id[:12])

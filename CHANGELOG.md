@@ -12,8 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ExecNotStartedError`, which `exec_command` of the Docker and Kubernetes
   backends raises when the container's runtime could not start the command. The
   Docker backend used to return the runtime's message as the command's output,
-  with exit code 126 to 128. A custom backend can raise it to get the same
-  replacement of a stuck container.
+  with exit code 126 to 128; the executor now always answers 126.
+- `ExecResult.out_of_processes`, set when a command ran and could not start a
+  process of its own. A custom backend can use both to get the same replacement
+  of a stuck container.
+
+### Changed
+
+- **`delete_container` raises when the container may still be there**, on Docker
+  and Kubernetes. It logged the error and returned, as if the container was gone.
+  One that is already gone is still not an error. The executor now calls it, so a
+  custom backend has to implement it.
 
 ### Fixed
 
@@ -27,13 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the Kubernetes backend already did not. A pod is also deleted in a few seconds
   instead of thirty. Containers created before the upgrade keep the old
   behaviour.
-- **A sandbox that no longer starts any command is replaced.** It stayed
+- **A sandbox that no longer runs any command is replaced.** It stayed
   `Running`, so every later command of its session went to it and failed. When
-  the runtime cannot start a command, the executor now tries a trivial one, for
-  as long as a command is allowed to run. If none starts, it deletes the
-  container and says so in the result (exit code 126): the files in it are gone
-  and the next command gets a new one. A command that does not exist, a
-  sandbox that is only busy, or a node out of reach never costs a container.
+  a container has no process left for a command, the executor now tries a trivial
+  one for up to 15 seconds. If none runs, it deletes the container and says so in
+  the result: the files in it are gone and the next command gets a new one. A
+  command that does not exist, a node out of reach, or a sandbox filled by a
+  command still running in the same process never costs a container.
 - **Kubernetes backend: commands that run in parallel no longer break it.** They
   shared one API client, whose transport the Kubernetes library swaps while it
   connects. Two commands overlapping at the wrong moment left it broken, and

@@ -446,7 +446,7 @@ class KubernetesSandboxBackend:
         return infos
 
     async def delete_container(self, container_id: str) -> None:
-        """Delete a sandbox pod."""
+        """Delete a sandbox pod, unless it is already gone."""
         self._init_client()
         try:
             await asyncio.to_thread(
@@ -454,8 +454,8 @@ class KubernetesSandboxBackend:
                 container_id,
                 self._namespace,
             )
-            # Clean up cache
-            self._session_pods = {k: v for k, v in self._session_pods.items() if v != container_id}
-            logger.info("Deleted sandbox pod %s", container_id)
-        except Exception:
-            logger.warning("Failed to delete pod %s", container_id, exc_info=True)
+        except Exception as e:
+            if "not found" not in str(e).lower():
+                raise
+        self._session_pods = {k: v for k, v in self._session_pods.items() if v != container_id}
+        logger.info("Deleted sandbox pod %s", container_id)

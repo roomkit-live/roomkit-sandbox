@@ -477,6 +477,17 @@ async def test_delete_container(backend):
 
 
 @pytest.mark.asyncio
+async def test_a_deletion_reports_what_it_could_not_remove(backend):
+    await backend.create_container("delete-test")
+    backend._core_api.deletion_error = Exception("(404) Reason: Not Found")
+    await backend.delete_container("sandbox-delete-test")
+
+    backend._core_api.deletion_error = Exception("502 Bad Gateway")
+    with pytest.raises(Exception, match="502 Bad Gateway"):
+        await backend.delete_container("sandbox-delete-test")
+
+
+@pytest.mark.asyncio
 async def test_list_containers_reports_every_managed_pod(backend):
     """The inventory verb: every pod, its labels, its phase, lower-cased."""
     await backend.create_container("inv-a", labels={"app.tenant_id": "t1"})

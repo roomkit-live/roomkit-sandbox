@@ -1,6 +1,6 @@
 # Sandbox Backends
 
-roomkit-sandbox provides three container backends for running sandbox commands. Each implements the same 4-method protocol, so the `ContainerSandboxExecutor` works identically with any of them.
+roomkit-sandbox provides three container backends for running sandbox commands. Each implements the same 5-method protocol, so the `ContainerSandboxExecutor` works identically with any of them.
 
 ## Docker Backend
 
@@ -159,15 +159,26 @@ SMOLBSD_DIR=~/smolBSD uv run pytest tests/test_smolbsd_e2e.py
 
 ## A sandbox that stops working
 
-A container can stay up and no longer start anything, for instance when its
-processes reach the limit the node sets. Docker and Kubernetes backends then
-raise `ExecNotStartedError`, and the executor:
+A container can stay up and no longer run anything, once its processes reach the
+limit set on it. Either the runtime refuses the command (`ExecNotStartedError`),
+or the command starts and cannot fork (`ExecResult.out_of_processes`). The
+executor then:
 
-1. tries a trivial command, for as long as a command is allowed to run
-   (`timeout`), since a running command can hold every process slot for a while;
-2. keeps the container if it starts: the command itself was at fault;
-3. otherwise deletes the container. The result has exit code 126 and says that
-   the files in it are gone. The next command gets a new container.
+1. tries a trivial command that forks, for up to 15 seconds;
+2. keeps the container as soon as one succeeds, or while another command is
+   running in it: that command may hold every process slot, and gives them back
+   when it ends;
+3. otherwise deletes the container. The result says that the files in it are
+   gone, and the next command gets a new container.
+
+Know its limits:
+
+- Only the commands of the current process are known to be running. One started
+  by another process on the same session only has the 15 seconds.
+- Only the caller whose command led to the deletion is told. Another executor on
+  the same session finds an empty sandbox.
+- A node that has itself run out of processes refuses commands in the same words,
+  so a sandbox on it is deleted too.
 
 A node or an API server out of reach is reported as it is, and deletes nothing.
 This relies on containerd's wording (`OCI runtime exec failed`), so on another

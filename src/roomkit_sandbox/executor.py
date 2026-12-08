@@ -13,9 +13,9 @@ Supports two modes:
 
 2. **With external backend** — pass any object implementing
    ``create_container``, ``exec_command``, ``container_exists``,
-   and ``find_container``.  ``exec_command`` must return an object
-   with ``exit_code``, ``stdout``, and ``stderr`` attributes (see
-   :class:`~roomkit_sandbox.ExecResult`)::
+   ``find_container`` and ``delete_container``.  ``exec_command`` must
+   return an object with ``exit_code``, ``stdout``, and ``stderr``
+   attributes (see :class:`~roomkit_sandbox.ExecResult`)::
 
        sandbox = ContainerSandboxExecutor(backend=my_backend)
 """
@@ -30,6 +30,7 @@ from typing import Any, Protocol, runtime_checkable
 from roomkit.sandbox import SandboxExecutor, SandboxResult
 from roomkit.sandbox.tools import SANDBOX_TOOL_SCHEMAS
 
+from roomkit_sandbox._health import command_running, is_stuck
 from roomkit_sandbox._shared import DEFAULT_IMAGE, ContainerInfo, ExecNotStartedError, ExecResult
 from roomkit_sandbox.commands import CommandBuilder, RtkCommandBuilder
 
@@ -39,14 +40,10 @@ logger = logging.getLogger("roomkit_sandbox")
 #: for a command it found and could not run).
 _NOT_STARTED_EXIT_CODE = 126
 
-#: Seconds between two attempts to start a trivial command in a container that
-#: just refused one.
-_PROBE_INTERVAL = 2.0
-
 _DISCARDED = (
-    "The sandbox could no longer start any command, so it was discarded with everything "
-    "in it: files, clones, installed packages. This command did not run. The next one "
-    "gets a new, empty sandbox. Cause: "
+    "The sandbox could no longer run any command, so it was discarded with everything in "
+    "it: files, clones, installed packages. The next command gets a new, empty sandbox. "
+    "Cause: "
 )
 
 
@@ -57,8 +54,12 @@ class ContainerBackendProtocol(Protocol):
     ``exec_command`` must return an object with ``exit_code: int``,
     ``stdout: str``, and ``stderr: str`` attributes. It may raise
     :class:`~roomkit_sandbox.ExecNotStartedError` when the container could not
-    start the command: the executor then checks whether the container still
-    starts any, and deletes it when it does not.
+    start the command, or set ``out_of_processes`` on its result when the
+    command could not start one of its own: the executor then checks whether
+    the container still runs anything, and deletes it when it does not.
+
+    ``delete_container`` raises when the container may still be there. One that
+    is already gone is not an error.
 
     ``list_containers`` is the inventory verb: every container this backend
     manages, narrowed by an exact-match label filter. The executor itself
@@ -188,47 +189,32 @@ class ContainerSandboxExecutor(SandboxExecutor):
                     result.stderr[:200],
                 )
 
-    async def _starts_commands(self, container_id: str) -> bool:
-        """Whether the container starts a trivial command, given time to recover.
-
-        A command still running can hold every process slot and release them
-        when it ends, so the container gets as long as a command is given. The
-        probe runs from ``/``: a working directory that is gone is not a
-        container that is stuck.
-        """
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._timeout
-        while True:
-            try:
-                await self._backend.exec_command(
-                    container_id, ["true"], workdir="/", timeout=self._timeout
-                )
-                return True
-            except ExecNotStartedError:
-                if loop.time() >= deadline:
-                    return False
-            await asyncio.sleep(_PROBE_INTERVAL)
-
     async def _discard_if_stuck(self, container_id: str) -> bool:
-        """Delete the container if it no longer starts any command.
+        """Delete the container if it no longer runs anything; whether it did.
 
-        ``True`` once it is gone. A container whose check fails is kept: one
-        that cannot be reached is not known to be stuck.
+        A container whose check fails is kept: one that cannot be reached is
+        not known to be stuck.
         """
         async with self._lock:
             if self._container_id != container_id:
                 return False  # a concurrent call already let go of it
             try:
-                if await self._starts_commands(container_id):
+                if not await is_stuck(self._backend, container_id):
                     return False
+                logger.error("Sandbox %s runs no command any more, discarding it", container_id)
+                await self._backend.delete_container(container_id)
             except Exception:
-                logger.warning("Could not check sandbox %s", container_id[:12], exc_info=True)
+                logger.warning("Sandbox %s is kept", container_id, exc_info=True)
                 return False
-            logger.error("Sandbox %s starts no command, discarding it", container_id)
-            await self._backend.delete_container(container_id)
             self._container_id = None
-            # ``delete_container`` logs a failure rather than raising it.
-            return not await self._backend.container_exists(container_id)
+            return True
+
+    async def _starved(self, container_id: str, answer: SandboxResult) -> SandboxResult:
+        """``answer``, from a command its container had no process for, with the
+        news that the container is gone when it had to be discarded."""
+        if not await self._discard_if_stuck(container_id):
+            return answer
+        return answer.model_copy(update={"error": f"{_DISCARDED}{answer.error}"})
 
     async def execute(
         self,
@@ -256,32 +242,34 @@ class ContainerSandboxExecutor(SandboxExecutor):
             timeout = self._timeout
 
         try:
-            result = await self._backend.exec_command(
-                container_id,
-                cmd,
-                workdir=self._workdir,
-                env=env,
-                timeout=timeout,
-            )
-            return SandboxResult(
-                exit_code=result.exit_code,
-                output=result.stdout,
-                error=result.stderr,
-            )
+            with command_running(container_id):
+                result = await self._backend.exec_command(
+                    container_id,
+                    cmd,
+                    workdir=self._workdir,
+                    env=env,
+                    timeout=timeout,
+                )
         except TimeoutError:
             return SandboxResult(
                 exit_code=124,
                 error=f"Command timed out after {timeout}s",
             )
         except ExecNotStartedError as exc:
-            discarded = await self._discard_if_stuck(container_id)
-            return SandboxResult(
-                exit_code=_NOT_STARTED_EXIT_CODE,
-                error=f"{_DISCARDED}{exc}" if discarded else str(exc),
+            return await self._starved(
+                container_id, SandboxResult(exit_code=_NOT_STARTED_EXIT_CODE, error=str(exc))
             )
         except Exception as exc:
             logger.exception("Sandbox command failed: %s", command)
             return SandboxResult(exit_code=1, error=str(exc))
+
+        answer = SandboxResult(
+            exit_code=result.exit_code, output=result.stdout, error=result.stderr
+        )
+        # A backend of the integrator's own may return its own kind of result.
+        if getattr(result, "out_of_processes", False):
+            return await self._starved(container_id, answer)
+        return answer
 
     def tool_definitions(self) -> list[dict[str, Any]]:
         """Return the full RTK tool catalog."""

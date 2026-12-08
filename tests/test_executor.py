@@ -7,8 +7,7 @@ import asyncio
 import pytest
 from roomkit.sandbox.tools import SANDBOX_TOOL_PREFIX, SANDBOX_TOOL_SCHEMAS
 
-from roomkit_sandbox import ContainerSandboxExecutor, ExecNotStartedError
-from roomkit_sandbox import executor as executor_module
+from roomkit_sandbox import ContainerSandboxExecutor, ExecNotStartedError, _health
 from roomkit_sandbox._shared import ExecResult
 
 
@@ -158,22 +157,25 @@ async def test_per_call_env_reaches_a_reused_container(backend):
 
 
 class StuckBackend(MockBackend):
-    """Containers that answer from a script: each exec takes the next answer,
-    an exception to raise or ``None`` for a success. The last one repeats."""
+    """Containers that answer from a script: each exec takes the next answer, an
+    exception to raise, a result, or ``None`` for a success. The last one repeats."""
 
     def __init__(self, *answers) -> None:
         super().__init__()
         self.answers = list(answers)
         self.deleted: list[str] = []
-        self.deletes = True
+        self.refusal: Exception | None = None
+        self.probe_workdirs: list[str] = []
 
     async def exec_command(self, container_id, cmd, **kwargs):
         result = await super().exec_command(container_id, cmd, **kwargs)
+        if cmd == _health._PROBE:
+            self.probe_workdirs.append(kwargs["workdir"])
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         await asyncio.sleep(0)  # concurrent execs overlap, as real ones do
-        if answer is not None:
+        if isinstance(answer, Exception):
             raise answer
-        return result
+        return answer or result
 
     async def create_container(self, session_id, labels=None, env=None):
         if self.deleted:  # a new container starts commands
@@ -181,20 +183,23 @@ class StuckBackend(MockBackend):
         return await super().create_container(session_id, labels, env)
 
     async def delete_container(self, container_id):
+        if self.refusal is not None:
+            raise self.refusal
         self.deleted.append(container_id)
-        if self.deletes:
-            await super().delete_container(container_id)
+        await super().delete_container(container_id)
 
 
 NOT_STARTED = ExecNotStartedError("OCI runtime exec failed: Resource temporarily unavailable")
+CANNOT_FORK = ExecResult(2, "", "sh: can't fork: Resource temporarily unavailable", True)
 
 
 @pytest.fixture
 def impatient(monkeypatch):
-    """An executor builder whose patience is one second, probed every 10 ms."""
-    monkeypatch.setattr(executor_module, "_PROBE_INTERVAL", 0.01)
+    """An executor builder; a container has 200 ms to recover, probed every 10 ms."""
+    monkeypatch.setattr(_health, "_PATIENCE", 0.2)
+    monkeypatch.setattr(_health, "_PROBE_INTERVAL", 0.01)
     return lambda backend, **kwargs: ContainerSandboxExecutor(
-        backend=backend, session_id="stuck", timeout=1, **kwargs
+        backend=backend, session_id="stuck", **kwargs
     )
 
 
@@ -214,6 +219,53 @@ async def test_a_container_that_starts_no_command_is_replaced(impatient):
     assert backend.created == ["mock-stuck", "mock-stuck"]
 
 
+async def test_a_container_where_commands_start_but_cannot_fork_is_replaced(impatient):
+    """With its last slot taken, a container still starts a process, which can
+    start none of its own."""
+    backend = StuckBackend(CANNOT_FORK)
+
+    failed = await impatient(backend).execute("bash", {"command": "ls | head"})
+
+    assert backend.deleted == ["mock-stuck"]
+    assert failed.exit_code == 2
+    assert "new, empty sandbox" in failed.error
+    assert CANNOT_FORK.stderr in failed.error
+
+
+@pytest.mark.parametrize("answer", [NOT_STARTED, CANNOT_FORK])
+async def test_a_command_still_running_protects_its_container(impatient, answer):
+    """It may hold every slot for longer than the container is given to recover,
+    and it may be another executor's on the same session."""
+    backend = StuckBackend(answer)
+    executor = impatient(backend)
+
+    with _health.command_running("mock-stuck"):
+        busy = await executor.execute("ls", {})
+    assert backend.deleted == []
+    assert "new, empty sandbox" not in busy.error
+
+    await executor.execute("ls", {})
+    assert backend.deleted == ["mock-stuck"]
+
+
+async def test_a_command_counts_as_running_until_it_ends(impatient):
+    class Watching(MockBackend):
+        async def exec_command(self, container_id, cmd, **kwargs):
+            self.seen = _health._running[container_id]
+            raise TimeoutError
+
+    backend = Watching()
+    assert (await impatient(backend).execute("ls", {})).exit_code == 124
+    assert backend.seen == 1
+    assert not _health._running
+
+
+def test_the_check_settles_within_one_tool_call():
+    """RoomKit bounds every sandbox tool but ``bash`` to 30 s by default: a longer
+    check would be cancelled each time, and start over at the next call."""
+    assert _health._PATIENCE + _health._PROBE_INTERVAL + _health._PROBE_TIMEOUT < 25
+
+
 async def test_a_command_that_cannot_start_does_not_cost_its_container(impatient):
     """No such executable: the runtime refuses it in the same words, and the
     container starts everything else."""
@@ -223,10 +275,12 @@ async def test_a_command_that_cannot_start_does_not_cost_its_container(impatient
 
     assert backend.deleted == []
     assert (result.exit_code, result.error) == (126, "executable file not found in $PATH")
+    # A working directory that is gone refuses every command started in it.
+    assert backend.probe_workdirs == ["/"]
 
 
 async def test_a_container_that_is_only_busy_is_kept(impatient):
-    """A running command held every process slot, then ended."""
+    """Something held every process slot, then ended."""
     backend = StuckBackend(NOT_STARTED, NOT_STARTED, NOT_STARTED, None)
 
     result = await impatient(backend).execute("bash", {"command": "echo hello"})
@@ -269,12 +323,13 @@ async def test_concurrent_calls_discard_a_stuck_container_once(impatient):
 
 async def test_a_deletion_that_failed_is_not_announced(impatient):
     backend = StuckBackend(NOT_STARTED)
-    backend.deletes = False
+    backend.refusal = RuntimeError("502 Bad Gateway")
+    executor = impatient(backend)
 
-    result = await impatient(backend).execute("ls", {})
+    assert (await executor.execute("ls", {})).error == str(NOT_STARTED)
 
-    assert backend.deleted == ["mock-stuck"]
-    assert result.error == str(NOT_STARTED)
+    backend.refusal = None  # the next call tries again
+    assert "new, empty sandbox" in (await executor.execute("ls", {})).error
 
 
 async def test_a_setup_command_that_cannot_start_does_not_stop_the_others(impatient):

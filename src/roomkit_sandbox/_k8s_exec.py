@@ -13,7 +13,12 @@ import re
 import shlex
 from typing import Any
 
-from roomkit_sandbox._shared import OCI_EXEC_FAILED, ExecNotStartedError, ExecResult
+from roomkit_sandbox._shared import (
+    OCI_EXEC_FAILED,
+    ExecNotStartedError,
+    ExecResult,
+    container_result,
+)
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -88,7 +93,7 @@ def run_to_end(resp: Any, payload: str | None) -> ExecResult:
     while resp.is_open():
         resp.update(timeout=1)
     # Read once it has closed: the client keeps what each channel received.
-    return ExecResult(
+    return container_result(
         exit_code=exit_code(resp.read_channel(_ERROR_CHANNEL)),
         stdout=resp.read_stdout(),
         stderr=resp.read_stderr(),

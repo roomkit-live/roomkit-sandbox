@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 DEFAULT_IMAGE = "ghcr.io/roomkit-live/sandbox:latest"
@@ -39,12 +40,27 @@ class ExecResult:
 
     Any external container backend passed to
     :class:`~roomkit_sandbox.ContainerSandboxExecutor` must return
-    objects with these three attributes from ``exec_command``.
+    objects with the first three attributes from ``exec_command``.
+
+    ``out_of_processes`` says that the command ran, and failed for want of a
+    process in a container that may have none left to give.
     """
 
     exit_code: int
     stdout: str
     stderr: str
+    out_of_processes: bool = False
+
+
+#: What a program says when ``fork`` answers ``EAGAIN``, at the container's process
+#: limit: the error's own text nearly everywhere, two words in ``dash``.
+_NO_PROCESS = re.compile(r"resource temporarily unavailable|cannot fork", re.IGNORECASE)
+
+
+def container_result(exit_code: int, stdout: str, stderr: str) -> ExecResult:
+    """The result of a command that ran in a container with a process limit."""
+    starved = exit_code != 0 and any(map(_NO_PROCESS.search, (stderr, stdout)))
+    return ExecResult(exit_code, stdout, stderr, out_of_processes=starved)
 
 
 @dataclass
