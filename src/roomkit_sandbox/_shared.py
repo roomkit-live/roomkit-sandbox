@@ -59,7 +59,7 @@ _NO_PROCESS = re.compile(r"resource temporarily unavailable|cannot fork", re.IGN
 
 def container_result(exit_code: int, stdout: str, stderr: str) -> ExecResult:
     """The result of a command that ran in a container with a process limit."""
-    starved = exit_code != 0 and any(map(_NO_PROCESS.search, (stderr, stdout)))
+    starved = exit_code != 0 and any(_NO_PROCESS.search(text) for text in (stderr, stdout))
     return ExecResult(exit_code, stdout, stderr, out_of_processes=starved)
 
 
