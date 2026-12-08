@@ -6,6 +6,15 @@ from dataclasses import dataclass
 
 DEFAULT_IMAGE = "ghcr.io/roomkit-live/sandbox:latest"
 
+#: What a sandbox container runs: a shell that does nothing but reap the
+#: processes commands leave behind, which would otherwise stay as zombies until
+#: the container has no process slot left. It has to be PID 1 itself, not a child
+#: of an init: the kernel shields PID 1 from the signals sent inside the
+#: container, so a command that kills everything it can (``kill -9 -1``) does not
+#: end the sandbox and lose its files. The traps cover the signals a shell
+#: handles on its own.
+KEEP_ALIVE = ["sh", "-c", 'trap "" INT TERM HUP; while :; do sleep 2000000 & wait; done']
+
 #: What containerd writes when the OCI runtime (runc, crun...) could not start a
 #: process in a container, under Docker and under Kubernetes alike. Nothing else
 #: tells that failure from a node that cannot be reached: the Kubernetes API

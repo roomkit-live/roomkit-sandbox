@@ -83,6 +83,17 @@ async def test_git_work_leaves_no_zombie(sandbox):
     assert (await _bash(sandbox, COUNT_ZOMBIES)).output.strip() == "0"
 
 
+@pytest.mark.parametrize(
+    "kill", ["pkill tail; pkill sleep", "kill -9 -1", "kill -TERM -1", "kill 1", "kill -INT 1"]
+)
+async def test_a_command_cannot_end_its_own_sandbox(sandbox, kill):
+    assert (await _bash(sandbox, "echo kept > file")).success
+
+    await _bash(sandbox, kill)
+
+    assert (await _bash(sandbox, "cat file")).output == "kept\n"
+
+
 async def test_parallel_commands_leave_the_backend_working(sandbox):
     for _ in range(20):
         results = await asyncio.gather(*(_bash(sandbox, f"echo {n}") for n in range(4)))

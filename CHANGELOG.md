@@ -22,10 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   left behind, and never reaped one. Git leaves some at each fetch or commit,
   so a Kubernetes pod whose kubelet bounds its processes (`podPidsLimit`) ran
   out of slots after a few hundred git operations, and no command started in it
-  again. Docker containers now run with an init, and Kubernetes pods share
-  their process namespace with the pause container, which reaps them. The image
-  is unchanged. A pod is also deleted in about a second instead of thirty.
-  Containers created before the upgrade keep the old behaviour.
+  again. Both backends now start the container with a shell that reaps them.
+  The image is unchanged, but the Docker backend no longer runs its `CMD`, as
+  the Kubernetes backend already did not. A pod is also deleted in a few seconds
+  instead of thirty. Containers created before the upgrade keep the old
+  behaviour.
 - **A sandbox that no longer starts any command is replaced.** It stayed
   `Running`, so every later command of its session went to it and failed. When
   the runtime cannot start a command, the executor now tries a trivial one, for

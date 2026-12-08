@@ -12,6 +12,7 @@ from uuid import uuid4
 import pytest
 
 from roomkit_sandbox import ExecNotStartedError
+from roomkit_sandbox._shared import KEEP_ALIVE
 from roomkit_sandbox.k8s_backend import (
     KubernetesSandboxBackend,
     _k8s_label,
@@ -267,12 +268,13 @@ async def test_callers_waiting_for_one_name_converge_on_one_pod(backend):
 
 @pytest.mark.asyncio
 async def test_orphaned_processes_have_a_parent_that_reaps_them(backend):
-    """``tail`` as PID 1 reaps nothing: every orphan stays a zombie until the pod
-    has no process slot left. The pause container takes PID 1 instead."""
+    """The container's own process reaps them, as PID 1: nothing shares or takes
+    that place, or a command could kill the process the container ends with."""
     await backend.create_container("reaped")
 
     (pod,) = backend._core_api.created_specs
-    assert pod.spec.share_process_namespace is True
+    assert pod.spec.containers[0].command == KEEP_ALIVE
+    assert not pod.spec.share_process_namespace
 
 
 def _sys_mounts(pod):

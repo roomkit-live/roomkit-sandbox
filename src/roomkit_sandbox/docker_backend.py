@@ -16,6 +16,7 @@ from typing import Any
 
 from roomkit_sandbox._shared import (
     DEFAULT_IMAGE,
+    KEEP_ALIVE,
     OCI_EXEC_FAILED,
     ContainerInfo,
     ExecNotStartedError,
@@ -104,14 +105,13 @@ class DockerSandboxBackend:
 
         kwargs: dict[str, Any] = {
             "image": self._image,
+            "command": KEEP_ALIVE,
             "detach": True,
             "labels": merged_labels,
             "environment": merged_env,
             "mem_limit": self._memory_limit,
             "cpu_count": self._cpu_count,
             "working_dir": "/workspace",
-            # An init as PID 1: it reaps the processes a command leaves behind.
-            "init": True,
         }
         if self._network:
             kwargs["network"] = self._network

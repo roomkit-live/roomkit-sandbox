@@ -15,7 +15,7 @@ import time
 from typing import Any
 
 from roomkit_sandbox._k8s_exec import env_payload, run_to_end, wrap_command
-from roomkit_sandbox._shared import DEFAULT_IMAGE, ContainerInfo, ExecResult
+from roomkit_sandbox._shared import DEFAULT_IMAGE, KEEP_ALIVE, ContainerInfo, ExecResult
 
 logger = logging.getLogger("roomkit_sandbox.k8s")
 
@@ -215,10 +215,8 @@ class KubernetesSandboxBackend:
             metadata=V1ObjectMeta(name=pod_name, labels=_pod_labels(session_id, labels)),
             spec=V1PodSpec(
                 restart_policy="Never",
-                # The pause container becomes PID 1 and reaps the processes a
-                # command leaves behind; ``tail`` would keep them as zombies
-                # until the pod has no process slot left.
-                share_process_namespace=True,
+                # Nothing in it stops on a signal: waiting longer gains nothing.
+                termination_grace_period_seconds=1,
                 service_account_name=self._service_account,
                 image_pull_secrets=(
                     [V1LocalObjectReference(name=self._image_pull_secret)]
@@ -230,7 +228,7 @@ class KubernetesSandboxBackend:
                     V1Container(
                         name="sandbox",
                         image=self._image,
-                        command=["tail", "-f", "/dev/null"],
+                        command=KEEP_ALIVE,
                         working_dir="/workspace",
                         env=env_vars,
                         resources=V1ResourceRequirements(

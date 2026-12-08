@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from roomkit_sandbox import ExecNotStartedError
+from roomkit_sandbox._shared import KEEP_ALIVE
 from roomkit_sandbox.docker_backend import DockerSandboxBackend
 
 # As Docker 29.8 reports them: the runtime's message is the command's output.
@@ -49,9 +50,11 @@ def backend(containers):
 
 
 async def test_orphaned_processes_have_a_parent_that_reaps_them(backend, containers):
-    """``tail`` as PID 1 reaps nothing: every orphan would stay a zombie."""
+    """The container's own process reaps them, as PID 1: an init in that place
+    would leave a command free to kill the process the container ends with."""
     await backend.create_container("reaped")
-    assert containers.run_kwargs["init"] is True
+    assert containers.run_kwargs["command"] == KEEP_ALIVE
+    assert not containers.run_kwargs.get("init")
 
 
 @pytest.mark.parametrize(
