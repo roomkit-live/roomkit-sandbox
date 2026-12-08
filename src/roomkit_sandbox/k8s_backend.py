@@ -58,6 +58,18 @@ def _k8s_label_value(value: str) -> str:
     return sanitized[:63] or "value"
 
 
+def _pod_labels(session_id: str, labels: dict[str, str] | None) -> dict[str, str]:
+    """The pod's labels: this backend's markers, then the caller's, sanitized."""
+    pod_labels = {
+        "app": "roomkit-sandbox",
+        "session": _k8s_label_value(session_id),
+        "managed-by": "roomkit-sandbox",
+    }
+    for k, v in (labels or {}).items():
+        pod_labels[_k8s_label(k)] = _k8s_label_value(v)
+    return pod_labels
+
+
 class KubernetesSandboxBackend:
     """Kubernetes backend for running sandbox pods.
 
@@ -183,26 +195,18 @@ class KubernetesSandboxBackend:
             V1SecurityContext,
         )
 
-        # Build labels (sanitize values — K8s forbids colons etc.)
-        k8s_labels = {
-            "app": "roomkit-sandbox",
-            "session": _k8s_label_value(session_id),
-            "managed-by": "roomkit-sandbox",
-        }
-        for k, v in (labels or {}).items():
-            k8s_labels[_k8s_label(k)] = _k8s_label_value(v)
-
-        # Build env vars
-        merged_env = dict(self._extra_env)
-        if env:
-            merged_env.update(env)
+        merged_env = {**self._extra_env, **(env or {})}
         env_vars = [V1EnvVar(name=k, value=v) for k, v in merged_env.items()]
         volumes, mounts = _hidden_sysfs() if self._hide_host_sysfs else (None, None)
 
         return V1Pod(
-            metadata=V1ObjectMeta(name=pod_name, labels=k8s_labels),
+            metadata=V1ObjectMeta(name=pod_name, labels=_pod_labels(session_id, labels)),
             spec=V1PodSpec(
                 restart_policy="Never",
+                # The pause container becomes PID 1 and reaps the processes a
+                # command leaves behind; ``tail`` would keep them as zombies
+                # until the pod has no process slot left.
+                share_process_namespace=True,
                 service_account_name=self._service_account,
                 image_pull_secrets=(
                     [V1LocalObjectReference(name=self._image_pull_secret)]

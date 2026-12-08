@@ -94,6 +94,8 @@ class DockerSandboxBackend:
             "mem_limit": self._memory_limit,
             "cpu_count": self._cpu_count,
             "working_dir": "/workspace",
+            # An init as PID 1: it reaps the processes a command leaves behind.
+            "init": True,
         }
         if self._network:
             kwargs["network"] = self._network

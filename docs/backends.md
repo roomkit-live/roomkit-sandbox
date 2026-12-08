@@ -34,6 +34,7 @@ docker pull ghcr.io/roomkit-live/sandbox:latest
 - ~500ms startup, instant reuse
 - RTK for token-optimized output
 - Per-user persistent containers (label-based discovery)
+- An init as PID 1 reaps the processes commands leave behind
 
 ---
 
@@ -63,6 +64,8 @@ sandbox = ContainerSandboxExecutor(backend=backend)
 - Non-root execution (UID 1000)
 - RestartPolicy: Never
 - Label-based pod discovery for session reuse
+- Process namespace shared with the pause container, which reaps the processes
+  commands leave behind
 
 **Characteristics:**
 - Pod isolation (shared kernel)

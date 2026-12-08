@@ -184,6 +184,16 @@ async def test_a_live_pod_holding_the_name_is_reused(backend):
     assert backend._core_api.deleted_pods == []
 
 
+@pytest.mark.asyncio
+async def test_orphaned_processes_have_a_parent_that_reaps_them(backend):
+    """``tail`` as PID 1 reaps nothing: every orphan stays a zombie until the pod
+    has no process slot left. The pause container takes PID 1 instead."""
+    await backend.create_container("reaped")
+
+    (pod,) = backend._core_api.created_specs
+    assert pod.spec.share_process_namespace is True
+
+
 def _sys_mounts(pod):
     container = pod.spec.containers[0]
     return [m for m in container.volume_mounts or [] if m.mount_path == "/sys"]

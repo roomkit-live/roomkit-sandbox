@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **No more zombies filling a sandbox, on Docker and Kubernetes.** The process a
+  container starts with (`tail`) became the parent of every process a command
+  left behind, and never reaped one. Git leaves some at each fetch or commit,
+  so a Kubernetes pod whose kubelet bounds its processes (`podPidsLimit`) ran
+  out of slots after a few hundred git operations, and no command started in it
+  again. Docker containers now run with an init, and Kubernetes pods share
+  their process namespace with the pause container, which reaps them. The image
+  is unchanged. A pod is also deleted in about a second instead of thirty.
+  Containers created before the upgrade keep the old behaviour.
+
 ## [0.6.0] — 2026-11-17
 
 ### Changed
